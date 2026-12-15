@@ -1,15 +1,21 @@
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
 import json
 import logging
 import os
-import tempfile
-import requests
+import sqlite3
+import time
+
+import httpx
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
 
 logger = logging.getLogger("truepos.scanner")
 
-CACHE_FILE = "vuln_cache.json"
+CACHE_DB = os.getenv("CACHE_DB", "vuln_cache.db")
+CACHE_TTL_SECONDS = 21600  # 6 hours
 OSV_QUERYBATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{vuln_id}"
+MAX_CONCURRENT_OSV_REQUESTS = 10
 NAMED_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
 
 
@@ -17,27 +23,87 @@ class ScannerUpstreamError(Exception):
     """Raised when the upstream vulnerability service fails."""
 
 
-def load_cache() -> dict:
-    if os.path.exists(CACHE_FILE):
-        try:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return {}
-    return {}
+def _get_cache_connection(db_path: str | None = None) -> sqlite3.Connection:
+    """Opens a SQLite cache connection with WAL mode and ensures the schema exists."""
+    conn = sqlite3.connect(db_path or CACHE_DB, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS vuln_cache (
+            package_name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            vulns_json TEXT NOT NULL,
+            cached_at REAL NOT NULL,
+            PRIMARY KEY (package_name, version)
+        )
+        """
+    )
+    return conn
 
 
-def save_cache(cache: dict) -> None:
-    cache_dir = os.path.dirname(os.path.abspath(CACHE_FILE))
-    fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".vuln_cache_", suffix=".tmp")
+def get_cached_vulns_batch(
+    packages: list[tuple[str, str]],
+    *,
+    now: float | None = None,
+    db_path: str | None = None,
+) -> dict[tuple[str, str], list[dict]]:
+    """Looks up requested (package, version) pairs in SQLite, ignoring expired entries."""
+    if not packages:
+        return {}
+
+    current_time = time.time() if now is None else now
+    hits: dict[tuple[str, str], list[dict]] = {}
+    conn = _get_cache_connection(db_path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
-        os.replace(tmp_path, CACHE_FILE)
-    except OSError:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
+        for pkg, ver in packages:
+            canonical = str(canonicalize_name(pkg))
+            row = conn.execute(
+                "SELECT vulns_json, cached_at FROM vuln_cache WHERE package_name = ? AND version = ?",
+                (canonical, ver),
+            ).fetchone()
+            if row is None:
+                continue
+            vulns_json, cached_at = row
+            if current_time - cached_at > CACHE_TTL_SECONDS:
+                logger.debug("Cache expired for %s==%s", canonical, ver)
+                continue
+            try:
+                hits[(canonical, ver)] = json.loads(vulns_json)
+            except json.JSONDecodeError:
+                logger.warning("Corrupt cache JSON for %s==%s; treating as miss", canonical, ver)
+    finally:
+        conn.close()
+
+    return hits
+
+
+def set_cached_vulns_batch(
+    entries: dict[tuple[str, str], list[dict]],
+    *,
+    now: float | None = None,
+    db_path: str | None = None,
+) -> None:
+    """Stores vulnerability lists in SQLite with the current Unix timestamp."""
+    if not entries:
+        return
+
+    current_time = time.time() if now is None else now
+    rows = [
+        (str(canonicalize_name(pkg)), ver, json.dumps(vulns), current_time)
+        for (pkg, ver), vulns in entries.items()
+    ]
+    conn = _get_cache_connection(db_path)
+    try:
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO vuln_cache (package_name, version, vulns_json, cached_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                rows,
+            )
+    finally:
+        conn.close()
 
 
 def _extract_osv_cve_id(vuln: dict) -> str:
@@ -88,30 +154,31 @@ def _deduplicate_vulns(raw_vulns: list[dict]) -> list[dict]:
     return list(by_cve.values())
 
 
-def _fetch_osv_vuln_details(vuln_id: str) -> dict:
-    """Fetches full advisory details for a single OSV ID."""
-    response = requests.get(OSV_VULN_URL.format(vuln_id=vuln_id), timeout=10)
-    response.raise_for_status()
-    return response.json()
+async def _fetch_osv_vuln_details(
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    vuln_id: str,
+) -> dict:
+    """Fetches full advisory details for a single OSV ID, bounded by a semaphore."""
+    async with semaphore:
+        response = await client.get(OSV_VULN_URL.format(vuln_id=vuln_id))
+        response.raise_for_status()
+        return response.json()
 
 
-def get_vulns_batch_from_osv(packages: list[tuple[str, str]]) -> dict[tuple[str, str], list[dict]]:
+async def get_vulns_batch_from_osv(
+    packages: list[tuple[str, str]],
+    client: httpx.AsyncClient | None = None,
+) -> dict[tuple[str, str], list[dict]]:
     """Fetches and deduplicates vulnerabilities for multiple (package, version) pairs via OSV batch API."""
-    unique_packages = list(dict.fromkeys((pkg.lower(), ver) for pkg, ver in packages))
+    unique_packages = list(
+        dict.fromkeys((str(canonicalize_name(pkg)), ver) for pkg, ver in packages)
+    )
     if not unique_packages:
         return {}
 
-    cache = load_cache()
-    results: dict[tuple[str, str], list[dict]] = {}
-    uncached: list[tuple[str, str]] = []
-
-    for pkg, ver in unique_packages:
-        cache_key = f"osv2:{pkg}:{ver}"
-        if cache_key in cache:
-            logger.debug("Cache hit for %s", cache_key)
-            results[(pkg, ver)] = cache[cache_key]
-        else:
-            uncached.append((pkg, ver))
+    results = get_cached_vulns_batch(unique_packages)
+    uncached = [pair for pair in unique_packages if pair not in results]
 
     if not uncached:
         return results
@@ -124,8 +191,8 @@ def get_vulns_batch_from_osv(packages: list[tuple[str, str]]) -> dict[tuple[str,
         ]
     }
 
-    try:
-        batch_resp = requests.post(OSV_QUERYBATCH_URL, json=batch_payload, timeout=15)
+    async def _query(active_client: httpx.AsyncClient) -> dict[tuple[str, str], list[dict]]:
+        batch_resp = await active_client.post(OSV_QUERYBATCH_URL, json=batch_payload, timeout=15.0)
         batch_resp.raise_for_status()
         batch_results = batch_resp.json().get("results", [])
 
@@ -140,10 +207,13 @@ def get_vulns_batch_from_osv(packages: list[tuple[str, str]]) -> dict[tuple[str,
 
         details_by_id: dict[str, dict] = {}
         if unique_ids:
-            with ThreadPoolExecutor(max_workers=min(8, len(unique_ids))) as pool:
-                for vuln_id, detail in zip(unique_ids, pool.map(_fetch_osv_vuln_details, unique_ids)):
-                    details_by_id[vuln_id] = detail
+            semaphore = asyncio.Semaphore(MAX_CONCURRENT_OSV_REQUESTS)
+            fetched = await asyncio.gather(
+                *(_fetch_osv_vuln_details(active_client, semaphore, vid) for vid in unique_ids)
+            )
+            details_by_id = dict(zip(unique_ids, fetched))
 
+        newly_cached: dict[tuple[str, str], list[dict]] = {}
         for (pkg, ver), item in zip(uncached, batch_results):
             raw_vulns = [
                 details_by_id[v["id"]]
@@ -152,36 +222,65 @@ def get_vulns_batch_from_osv(packages: list[tuple[str, str]]) -> dict[tuple[str,
             ]
             deduped = _deduplicate_vulns(raw_vulns)
             results[(pkg, ver)] = deduped
-            cache[f"osv2:{pkg}:{ver}"] = deduped
+            newly_cached[(pkg, ver)] = deduped
 
-        save_cache(cache)
+        set_cached_vulns_batch(newly_cached)
         return results
 
-    except requests.RequestException as e:
+    try:
+        if client is not None:
+            return await _query(client)
+        async with httpx.AsyncClient(timeout=10.0) as owned_client:
+            return await _query(owned_client)
+    except (httpx.HTTPError, ValueError) as e:
         logger.exception("Error batch querying OSV.dev")
         raise ScannerUpstreamError("Failed to query upstream vulnerability service") from e
 
 
-def get_vulns_from_osv(package_name: str, version: str) -> list[dict]:
+async def get_vulns_from_osv(
+    package_name: str,
+    version: str,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict]:
     """Fetches vulnerabilities for a single PyPI package and version from OSV.dev."""
-    pkg = package_name.lower()
-    return get_vulns_batch_from_osv([(pkg, version)]).get((pkg, version), [])
+    pkg = str(canonicalize_name(package_name))
+    batch = await get_vulns_batch_from_osv([(pkg, version)], client=client)
+    return batch.get((pkg, version), [])
+
+
+def parse_requirements(text: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Parses requirements.txt into pinned (canonical_name, version) pairs and unscanned lines."""
+    packages: list[tuple[str, str]] = []
+    unscanned_lines: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+
+        try:
+            req = Requirement(line)
+        except InvalidRequirement:
+            unscanned_lines.append(line)
+            continue
+
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+
+        canonical_name = str(canonicalize_name(req.name))
+        specs = list(req.specifier)
+        if len(specs) == 1 and specs[0].operator in ("==", "===") and "*" not in specs[0].version:
+            packages.append((canonical_name, specs[0].version))
+        else:
+            unscanned_lines.append(line)
+
+    return list(dict.fromkeys(packages)), list(dict.fromkeys(unscanned_lines))
 
 
 def parse_pinned_requirements(text: str) -> list[tuple[str, str]]:
-    """Extracts unique (package, version) pairs from pinned 'pkg==ver' lines."""
-    packages: list[tuple[str, str]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if not line or "==" not in line:
-            continue
-        parts = line.split("==")
-        if len(parts) == 2:
-            lib_name = parts[0].strip().lower()
-            version = parts[1].strip()
-            if lib_name and version:
-                packages.append((lib_name, version))
-    return list(dict.fromkeys(packages))
+    """Extracts unique pinned (canonical_name, version) pairs from requirements text."""
+    packages, _ = parse_requirements(text)
+    return packages
 
 
 def format_vuln_finding(lib_name: str, version: str, v: dict) -> dict:
@@ -206,9 +305,9 @@ def scan_requirements(filepath: str) -> list[dict]:
     results = []
     try:
         with open(filepath, "r", encoding="utf-8") as f:
-            packages = parse_pinned_requirements(f.read())
+            packages, _ = parse_requirements(f.read())
 
-        vulns_by_pkg = get_vulns_batch_from_osv(packages)
+        vulns_by_pkg = asyncio.run(get_vulns_batch_from_osv(packages))
         for lib_name, version in packages:
             for v in vulns_by_pkg.get((lib_name, version), []):
                 results.append(format_vuln_finding(lib_name, version, v))

@@ -1,7 +1,34 @@
+# Python
 __pycache__/
 *.py[cod]
+*$py.class
+*.egg-info/
 .venv/
 venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
 .env
+.env.*
+!.env.example
+
+# SQLite & Cache
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 vuln_cache.json
 .vuln_cache_*.tmp
+
+# Docker (local overrides)
+docker-compose.override.yml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Personal audit notes
+snooping_report.md
